@@ -45,6 +45,7 @@ export class AdminSettingsController {
       status: {
         agora: !!(await this.settings.getOrEnv('agora.appId', 'AGORA_APP_ID')),
         email: await this.mail.configured(),
+        emailProvider: await this.mail.provider(),
         push: await this.push.configured(),
       },
     };
@@ -74,12 +75,19 @@ export class AdminSettingsController {
   @Post('test/email')
   @HttpCode(200)
   async testEmail(@Body() dto: TestEmailDto) {
+    const provider = await this.mail.provider();
+    const via = provider === 'brevo' ? 'Brevo' : 'Gmail';
     try {
       await this.mail.verify();
-      await this.mail.send(dto.to, 'পরীক্ষামূলক ইমেইল — Doctor Platform', '<p>Gmail সঠিকভাবে যুক্ত হয়েছে ✅<br/>Gmail is connected correctly.</p>', 'Gmail is connected correctly.');
-      return { ok: true, message: `Test email sent to ${dto.to}` };
+      await this.mail.send(
+        dto.to,
+        'পরীক্ষামূলক ইমেইল — Doctor Platform',
+        `<p>ইমেইল সঠিকভাবে যুক্ত হয়েছে ✅ (${via})<br/>Email is connected correctly.</p>`,
+        `Email is connected correctly (${via}).`,
+      );
+      return { ok: true, message: `Test email sent to ${dto.to} via ${via}. Check the inbox (and spam folder).` };
     } catch (e) {
-      throw new BadRequestException(`Gmail rejected the login: ${(e as Error).message}. Use a Google App password (not your normal password).`);
+      throw new BadRequestException(`${via}: ${(e as Error).message}`);
     }
   }
 

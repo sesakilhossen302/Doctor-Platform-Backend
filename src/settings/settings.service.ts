@@ -12,6 +12,8 @@ export const SETTING_KEYS = {
   'mail.gmailUser': { secret: false },
   'mail.appPassword': { secret: true },
   'mail.fromName': { secret: false },
+  /** Brevo transactional email API (HTTPS) — works on hosts that block SMTP, e.g. Railway Trial/Hobby. */
+  'mail.brevoApiKey': { secret: true },
   'firebase.projectId': { secret: false },
   'firebase.apiKey': { secret: false },
   'firebase.messagingSenderId': { secret: false },
