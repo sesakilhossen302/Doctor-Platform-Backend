@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   AppointmentStatus,
@@ -19,6 +19,14 @@ import { PushService } from '../settings/push.service';
 
 /** How long a call rings before it is marked MISSED. */
 const RING_TIMEOUT_MS = 45_000;
+/**
+ * An appointment is closed by its call only when the doctor hangs up, or when the call lasted
+ * at least this long. A dropped connection after a few seconds leaves the paid booking open,
+ * so the patient can call again.
+ */
+const COMPLETE_AFTER_SEC = 120;
+/** How often stale RINGING calls are swept (covers server restarts, where the timer is lost). */
+const RING_SWEEP_MS = 15_000;
 /** Patients may start an appointment call this long before / after the slot. */
 const JOIN_EARLY_MIN = 15;
 const JOIN_LATE_MIN = 60;
@@ -59,9 +67,10 @@ type ConsultationView = Prisma.ConsultationGetPayload<{ select: typeof CONSULTAT
  * Every transition is a conditional UPDATE, so two clicks can never both win.
  */
 @Injectable()
-export class ConsultationsService {
+export class ConsultationsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(ConsultationsService.name);
   private readonly joinAnytime: boolean;
+  private sweeper?: NodeJS.Timeout;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -136,6 +145,31 @@ export class ConsultationsService {
     setTimeout(() => this.markMissed(c.id).catch((e) => this.logger.error(e)), RING_TIMEOUT_MS).unref();
   }
 
+  /**
+   * The in-memory ring timer is lost when the server restarts (or runs on another instance),
+   * so a periodic sweep also marks every call that has rung too long as MISSED.
+   */
+  async sweepStaleRinging() {
+    const stale = await this.prisma.consultation.findMany({
+      where: { status: ConsultationStatus.RINGING, ringingAt: { lt: new Date(Date.now() - RING_TIMEOUT_MS) } },
+      select: { id: true },
+      take: 200,
+    });
+    for (const { id } of stale) await this.markMissed(id);
+  }
+
+  onModuleInit() {
+    const instance = process.env.NODE_APP_INSTANCE;
+    if (instance === undefined || instance === '0') {
+      this.sweeper = setInterval(() => this.sweepStaleRinging().catch((e) => this.logger.error(e)), RING_SWEEP_MS);
+      this.sweeper.unref();
+    }
+  }
+
+  onModuleDestroy() {
+    if (this.sweeper) clearInterval(this.sweeper);
+  }
+
   private async markMissed(id: string) {
     const { count } = await this.prisma.consultation.updateMany({
       where: { id, status: ConsultationStatus.RINGING },
@@ -189,8 +223,9 @@ export class ConsultationsService {
         where: { id, status: ConsultationStatus.ONGOING },
         data: { status: ConsultationStatus.ENDED, endedAt: now, durationSec, endedBy: role },
       });
-      // A completed doctor call closes the appointment.
-      if (count && c.appointmentId) {
+      // The doctor hanging up, or a real conversation, closes the appointment. A short call ended
+      // by the patient (usually a dropped connection) keeps it open so they can call again.
+      if (count && c.appointmentId && (role === 'doctor' || durationSec >= COMPLETE_AFTER_SEC)) {
         await this.prisma.appointment.updateMany({ where: { id: c.appointmentId, status: AppointmentStatus.CONFIRMED }, data: { status: AppointmentStatus.COMPLETED } });
       }
       if (count) await this.audit.log({ actorId: user.sub, action: 'consultation.end', entity: 'consultations', entityId: id, after: { durationSec, endedBy: role } });

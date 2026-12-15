@@ -14,6 +14,12 @@ export const SETTING_KEYS = {
   'mail.fromName': { secret: false },
   /** Brevo transactional email API (HTTPS) — works on hosts that block SMTP, e.g. Railway Trial/Hobby. */
   'mail.brevoApiKey': { secret: true },
+  /**
+   * Gmail through a Google Apps Script web app (HTTPS). Sends from the admin's own Gmail without
+   * SMTP, so it works on Railway Trial/Hobby. The secret proves the request comes from this server.
+   */
+  'mail.gscriptUrl': { secret: false },
+  'mail.gscriptSecret': { secret: true },
   'firebase.projectId': { secret: false },
   'firebase.apiKey': { secret: false },
   'firebase.messagingSenderId': { secret: false },

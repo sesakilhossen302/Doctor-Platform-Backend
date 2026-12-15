@@ -11,7 +11,8 @@ import { addDays, dhakaDate, dhakaDateTime } from '../common/utils';
 import { PrismaService } from '../prisma/prisma.service';
 
 const PAID: AppointmentStatus[] = [AppointmentStatus.CONFIRMED, AppointmentStatus.COMPLETED, AppointmentStatus.NO_SHOW];
-const STAFF_ASSIGNABLE: Role[] = [Role.ADMIN, Role.CALL_AGENT, Role.DOCTOR_ASSISTANT];
+// DOCTOR_ASSISTANT has no screens or API permissions yet, so it cannot be assigned (it could never log in).
+const STAFF_ASSIGNABLE: Role[] = [Role.ADMIN, Role.CALL_AGENT];
 
 class StaffDto {
   @ApiProperty() @IsString() @MaxLength(80) name: string;

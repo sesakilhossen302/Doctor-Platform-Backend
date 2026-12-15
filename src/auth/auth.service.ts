@@ -21,6 +21,7 @@ import { RequestOtpDto, VerifyOtpDto } from './auth.dto';
 
 const sha256 = (v: string) => createHash('sha256').update(v).digest('hex');
 const MAX_OTP_ATTEMPTS = 5;
+const APP_ROLES: Role[] = [Role.PATIENT, Role.DOCTOR];
 const OTP_RESEND_SECONDS = 60;
 
 @Injectable()
@@ -67,7 +68,7 @@ export class AuthService {
       );
     }
     const code = sendEmail ? String(randomInt(0, 1_000_000)).padStart(6, '0') : '123456';
-    await this.prisma.otpCode.create({
+    const otp = await this.prisma.otpCode.create({
       data: { phone: identifier, codeHash: sha256(`${identifier}:${code}`), expiresAt: new Date(Date.now() + this.otpTtl * 1000) },
     });
 
@@ -76,6 +77,8 @@ export class AuthService {
         await this.mail.sendOtp(identifier, code);
       } catch (e) {
         this.logger.error(`OTP email failed: ${(e as Error).message}`);
+        // The code never reached the user: forget it so they can retry at once (no 60 s wait).
+        await this.prisma.otpCode.delete({ where: { id: otp.id } }).catch(() => undefined);
         throw new ServiceUnavailableException('Could not send the email right now. Please try again');
       }
     }
@@ -90,15 +93,21 @@ export class AuthService {
       orderBy: { createdAt: 'desc' },
     });
     if (!otp) throw new BadRequestException('Code expired. Please request a new one');
-    if (otp.attempts >= MAX_OTP_ATTEMPTS) throw new ForbiddenException('Too many attempts. Please request a new code');
+    // Count the attempt BEFORE checking the code, with a conditional update, so even many
+    // parallel guesses can never get more than MAX_OTP_ATTEMPTS tries at one code.
+    const { count: allowed } = await this.prisma.otpCode.updateMany({
+      where: { id: otp.id, attempts: { lt: MAX_OTP_ATTEMPTS } },
+      data: { attempts: { increment: 1 } },
+    });
+    if (!allowed) throw new ForbiddenException('Too many attempts. Please request a new code');
 
     const expected = Buffer.from(otp.codeHash);
     const given = Buffer.from(sha256(`${identifier}:${code}`));
-    if (expected.length !== given.length || !timingSafeEqual(expected, given)) {
-      await this.prisma.otpCode.update({ where: { id: otp.id }, data: { attempts: { increment: 1 } } });
-      throw new BadRequestException('Incorrect code');
-    }
-    await this.prisma.otpCode.update({ where: { id: otp.id }, data: { consumedAt: new Date() } });
+    if (expected.length !== given.length || !timingSafeEqual(expected, given)) throw new BadRequestException('Incorrect code');
+
+    // A code can be used exactly once, even if two requests arrive together.
+    const { count: consumed } = await this.prisma.otpCode.updateMany({ where: { id: otp.id, consumedAt: null }, data: { consumedAt: new Date() } });
+    if (!consumed) throw new BadRequestException('Code expired. Please request a new one');
 
     const where = kind === 'email' ? { email: identifier } : { phone: identifier };
     let user = await this.prisma.user.findUnique({ where });
@@ -108,8 +117,8 @@ export class AuthService {
         data: { ...where, role: Role.PATIENT, patient: { create: { consentAt: new Date() } } },
       });
     }
-    // Staff accounts use the password login on the dashboard, not OTP.
-    if (STAFF_ROLES.includes(user.role)) throw new ForbiddenException('Staff accounts sign in on the admin dashboard');
+    // Only patients and doctors use the mobile app; staff sign in with a password on the dashboard.
+    if (!APP_ROLES.includes(user.role)) throw new ForbiddenException('Staff accounts sign in on the admin dashboard');
     this.assertActive(user);
     return { ...(await this.issueTokens(user)), isNewUser };
   }

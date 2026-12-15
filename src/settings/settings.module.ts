@@ -64,6 +64,14 @@ export class AdminSettingsController {
         throw new BadRequestException('Service account must be the full JSON file downloaded from Firebase (with project_id, client_email, private_key)');
       }
     }
+    const nonText = Object.entries(dto.values).filter(([, v]) => typeof v !== 'string').map(([k]) => k);
+    if (nonText.length) throw new BadRequestException(`Setting values must be text: ${nonText.join(', ')}`);
+    const scriptUrl = dto.values['mail.gscriptUrl']?.trim();
+    if (scriptUrl && !/^https:\/\/script\.google\.com\/(a\/macros\/[\w.-]+|macros)\/s\/[\w-]+\/exec$/.test(scriptUrl)) {
+      throw new BadRequestException('Apps Script Web app URL looks like https://script.google.com/macros/s/…/exec');
+    }
+    const scriptSecret = dto.values['mail.gscriptSecret']?.trim();
+    if (scriptSecret && scriptSecret.length < 24) throw new BadRequestException('Apps Script secret must be at least 24 characters — use Generate');
     const appId = dto.values['agora.appId'];
     if (appId && !/^[0-9a-f]{32}$/i.test(appId.trim())) throw new BadRequestException('Agora App ID is a 32-character hexadecimal string');
     const certificate = dto.values['agora.certificate'];
@@ -76,16 +84,17 @@ export class AdminSettingsController {
   @HttpCode(200)
   async testEmail(@Body() dto: TestEmailDto) {
     const provider = await this.mail.provider();
-    const via = provider === 'brevo' ? 'Brevo' : 'Gmail';
+    const via = provider === 'brevo' ? 'Brevo' : provider === 'gscript' ? 'Gmail (Apps Script)' : 'Gmail SMTP';
     try {
-      await this.mail.verify();
+      const info = await this.mail.verify();
       await this.mail.send(
         dto.to,
         'পরীক্ষামূলক ইমেইল — Doctor Platform',
         `<p>ইমেইল সঠিকভাবে যুক্ত হয়েছে ✅ (${via})<br/>Email is connected correctly.</p>`,
         `Email is connected correctly (${via}).`,
       );
-      return { ok: true, message: `Test email sent to ${dto.to} via ${via}. Check the inbox (and spam folder).` };
+      const quota = info && typeof info.quota === 'number' ? ` About ${Math.max(0, info.quota - 1)} more emails can be sent today.` : '';
+      return { ok: true, message: `Test email sent to ${dto.to} via ${via}. Check the inbox (and spam folder).${quota}` };
     } catch (e) {
       throw new BadRequestException(`${via}: ${(e as Error).message}`);
     }

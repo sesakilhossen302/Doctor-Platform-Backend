@@ -100,9 +100,10 @@ function listen(token) {
   ok(acc2.status === 400, 'Accepting twice is rejected');
 
   await new Promise((r) => setTimeout(r, 1200));
-  const end = await api('POST', `/consultations/${call.data.id}/end`, null, patient.accessToken);
+  // The doctor hangs up → the appointment is complete (a short call the patient ends keeps it open).
+  const end = await api('POST', `/consultations/${call.data.id}/end`, null, doctor.accessToken);
   ok(end.status === 200 && end.data.status === 'ENDED' && end.data.durationSec >= 1, `Call ended, duration ${end.data.durationSec}s`, end.data);
-  ok(!!(await dSock.waitFor('call:status', (p) => p.id === call.data.id && p.status === 'ENDED')), 'Doctor notified: call ended');
+  ok(!!(await pSock.waitFor('call:status', (p) => p.id === call.data.id && p.status === 'ENDED')), 'Patient notified: call ended');
   const done = (await api('GET', `/appointments/me/${booking.id}`, null, patient.accessToken)).data;
   ok(done.status === 'COMPLETED', 'Appointment marked COMPLETED after the call');
 

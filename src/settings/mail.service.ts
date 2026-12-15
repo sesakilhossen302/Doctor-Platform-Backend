@@ -6,18 +6,22 @@ import { SettingsService } from './settings.service';
 const BREVO_API = 'https://api.brevo.com/v3';
 const HTTP_TIMEOUT_MS = 15_000;
 
+export type MailProvider = 'gscript' | 'brevo' | 'smtp';
+
 type MailCreds =
+  | { kind: 'gscript'; url: string; secret: string; fromName: string }
   | { kind: 'brevo'; apiKey: string; from: string; fromName: string }
   | { kind: 'smtp'; user: string; pass: string; from: string; fromName: string };
 
 /**
- * Sends email (login codes, test mails) with one of two providers, configured in the admin dashboard:
+ * Sends email (login codes, test mails) with one of three providers, configured in the admin dashboard.
+ * The first one that is set up is used:
  *
- *  - **Brevo API (HTTPS)** — preferred when a Brevo API key is set. Works everywhere, including hosts
- *    that block outbound SMTP (Railway Trial/Hobby block ports 465/587).
- *  - **Gmail SMTP** — Gmail address + Google "App password". Only where SMTP is allowed.
- *
- * The sender address is the "Gmail address" field (for Brevo it must be a verified sender there).
+ *  1. **Gmail via Google Apps Script (HTTPS)** — a tiny script in the admin's Google account sends
+ *     from their real Gmail. Free (~100 emails/day), no SMTP, so it works on Railway Trial/Hobby.
+ *  2. **Brevo API (HTTPS)** — when a Brevo API key is set (sender must be verified in Brevo).
+ *  3. **Gmail SMTP** — Gmail address + Google "App password". Only where the host allows SMTP;
+ *     Railway Trial/Hobby block ports 465/587, so the request just times out there.
  */
 @Injectable()
 export class MailService {
@@ -29,6 +33,10 @@ export class MailService {
   private async creds(): Promise<MailCreds | null> {
     const from = await this.settings.getOrEnv('mail.gmailUser', 'MAIL_GMAIL_USER');
     const fromName = (await this.settings.get('mail.fromName')) ?? 'ডাক্তার দেখান';
+    const url = await this.settings.getOrEnv('mail.gscriptUrl', 'MAIL_GSCRIPT_URL');
+    const secret = await this.settings.getOrEnv('mail.gscriptSecret', 'MAIL_GSCRIPT_SECRET');
+    // Apps Script always sends from the Google account that deployed it, so no sender address is needed.
+    if (url && secret) return { kind: 'gscript', url: url.trim(), secret: secret.trim(), fromName };
     if (!from) return null;
     const apiKey = await this.settings.getOrEnv('mail.brevoApiKey', 'BREVO_API_KEY');
     if (apiKey) return { kind: 'brevo', apiKey: apiKey.trim(), from, fromName };
@@ -40,13 +48,13 @@ export class MailService {
     return !!(await this.creds());
   }
 
-  async provider(): Promise<'brevo' | 'smtp' | null> {
+  async provider(): Promise<MailProvider | null> {
     return (await this.creds())?.kind ?? null;
   }
 
   private async required() {
     const c = await this.creds();
-    if (!c) throw new ServiceUnavailableException('Email is not configured: add the sender address and a Brevo API key (or Gmail App password) in Admin → Settings → Integrations');
+    if (!c) throw new ServiceUnavailableException('Email is not configured: connect Gmail (Google Apps Script) or Brevo in Admin → Settings → Integrations');
     return c;
   }
 
@@ -82,8 +90,44 @@ export class MailService {
     return data;
   }
 
+  /**
+   * Calls the Apps Script web app. Google answers a POST to /exec with a 302 to a one-time result
+   * URL; fetch follows it with a GET, which returns the script's JSON reply.
+   */
+  private async gscript(c: Extract<MailCreds, { kind: 'gscript' }>, body: Record<string, unknown>) {
+    let res: Response;
+    try {
+      res = await fetch(c.url, {
+        method: 'POST',
+        headers: { 'content-type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ ...body, secret: c.secret }),
+        redirect: 'follow',
+        signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+      });
+    } catch (e) {
+      throw new Error(`Could not reach the Google Apps Script URL (${(e as Error).message}). Check the Web app URL.`);
+    }
+    const raw = await res.text();
+    let data: { ok?: boolean; error?: string; quota?: number; email?: string };
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      throw new Error(
+        res.status === 404
+          ? 'Google Apps Script URL not found (404). Copy the Web app URL that ends with /exec.'
+          : 'Google Apps Script did not answer with JSON. In Deploy → Manage deployments, set "Execute as: Me" and "Who has access: Anyone", then deploy again.',
+      );
+    }
+    if (!data.ok) throw new Error(`Google Apps Script: ${data.error ?? 'unknown error'}`);
+    return data;
+  }
+
   async send(to: string, subject: string, html: string, text: string) {
     const c = await this.required();
+    if (c.kind === 'gscript') {
+      await this.gscript(c, { action: 'send', to, subject, html, text, fromName: c.fromName });
+      return;
+    }
     if (c.kind === 'brevo') {
       await this.brevo(c.apiKey, '/smtp/email', {
         sender: { email: c.from, name: c.fromName },
@@ -113,9 +157,13 @@ export class MailService {
     this.logger.log(`OTP email sent to ${to.replace(/(.{2}).*(@.*)/, '$1***$2')}`);
   }
 
-  /** Checks the credentials; throws a readable message on failure. */
-  async verify() {
+  /** Checks the credentials; throws a readable message on failure. Returns extra info when available. */
+  async verify(): Promise<{ quota?: number; email?: string } | void> {
     const c = await this.required();
+    if (c.kind === 'gscript') {
+      const r = await this.gscript(c, { action: 'ping' });
+      return { quota: r.quota, email: r.email };
+    }
     if (c.kind === 'brevo') {
       await this.brevo(c.apiKey, '/account');
       return;

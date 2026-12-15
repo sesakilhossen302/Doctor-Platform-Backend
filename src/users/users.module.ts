@@ -1,7 +1,7 @@
 import { Body, Controller, Get, Injectable, Module, Patch } from '@nestjs/common';
 import { ApiBearerAuth, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsEmail, IsEnum, IsInt, IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
+import { IsEnum, IsInt, IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
 import { Gender, Role } from '@prisma/client';
 import { AuthUser, CurrentUser, Roles } from '../common/decorators';
 import { dateOnly } from '../common/utils';
@@ -9,7 +9,6 @@ import { PrismaService } from '../prisma/prisma.service';
 
 class UpdateProfileDto {
   @ApiPropertyOptional() @IsOptional() @IsString() @MinLength(2) @MaxLength(80) name?: string;
-  @ApiPropertyOptional() @IsOptional() @IsEmail() email?: string;
   @ApiPropertyOptional({ example: '1992-04-15' }) @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) dateOfBirth?: string;
   @ApiPropertyOptional({ enum: Gender }) @IsOptional() @IsEnum(Gender) gender?: Gender;
   @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(300) address?: string;
@@ -38,15 +37,18 @@ export class UsersService {
     return this.prisma.user.findUniqueOrThrow({ where: { id: userId }, select: PROFILE_SELECT });
   }
 
-  /** Owner-only: a patient can only ever update their own profile. */
+  /**
+   * Owner-only: a patient can only ever update their own profile.
+   * Email is NOT editable here: it is a login identifier, so it is only ever set by proving
+   * ownership with an emailed code (otherwise someone could claim another person's address).
+   */
   async update(userId: string, dto: UpdateProfileDto) {
-    const { name, email, dateOfBirth, ...patient } = dto;
+    const { name, dateOfBirth, ...patient } = dto;
     const patientData = { ...patient, ...(dateOfBirth && { dateOfBirth: dateOnly(dateOfBirth) }) };
     return this.prisma.user.update({
       where: { id: userId },
       data: {
         name: name?.trim(),
-        email: email?.toLowerCase(),
         patient: { upsert: { create: patientData, update: patientData } },
       },
       select: PROFILE_SELECT,

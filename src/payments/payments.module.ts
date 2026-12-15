@@ -27,6 +27,9 @@ import { PrismaService } from '../prisma/prisma.service';
 import { RealtimeService } from '../realtime/realtime.gateway';
 import { PushService } from '../settings/push.service';
 
+/** Thrown inside the payment transaction to roll it back when the booking can no longer be paid. */
+class ReservationExpired extends Error {}
+
 class AdminPaymentQuery extends PaginationDto {
   @ApiPropertyOptional({ enum: PaymentStatus }) @IsOptional() @IsEnum(PaymentStatus) status?: PaymentStatus;
 }
@@ -117,33 +120,50 @@ export class PaymentsService {
     if (payment.status !== PaymentStatus.INITIATED) throw new BadRequestException('This payment is closed');
 
     const trxId = `DEMO${randomBytes(5).toString('hex').toUpperCase()}`;
-    const ok = await this.prisma.$transaction(async (tx) => {
-      if (payment.appointmentId) {
-        // Confirm only if the hold is still valid — atomic, so an expired hold can never be confirmed.
-        const { count } = await tx.appointment.updateMany({
-          where: { id: payment.appointmentId, status: AppointmentStatus.PENDING_PAYMENT, holdExpiresAt: { gt: new Date() } },
-          data: { status: AppointmentStatus.CONFIRMED, holdExpiresAt: null },
+    let outcome: 'paid' | 'duplicate';
+    try {
+      outcome = await this.prisma.$transaction(async (tx) => {
+        // Claim the payment first. A second request (double tap) waits on this row lock and then
+        // finds it no longer INITIATED, so only one request can ever confirm or fail a payment.
+        const claimed = await tx.payment.updateMany({
+          where: { id: payment.id, status: PaymentStatus.INITIATED },
+          data: { status: PaymentStatus.SUCCESS, trxId, paidAt: new Date(), raw: { provider: 'DEMO', simulated: true } },
         });
-        if (!count) return false;
-        const a = await tx.appointment.findUniqueOrThrow({ where: { id: payment.appointmentId }, select: { slotId: true } });
-        await tx.appointmentSlot.update({ where: { id: a.slotId }, data: { status: SlotStatus.BOOKED, holdExpiresAt: null } });
-      }
-      if (payment.callRequestId) {
-        const { count } = await tx.callRequest.updateMany({
-          where: { id: payment.callRequestId, status: CallRequestStatus.PAYMENT_PENDING },
-          data: { status: CallRequestStatus.QUEUED, queuedAt: new Date() },
-        });
-        if (!count) return false;
-      }
-      await tx.payment.update({
-        where: { id: payment.id },
-        data: { status: PaymentStatus.SUCCESS, trxId, paidAt: new Date(), raw: { provider: 'DEMO', simulated: true } },
-      });
-      return true;
-    });
+        if (!claimed.count) return 'duplicate' as const;
 
-    if (!ok) {
-      await this.prisma.payment.update({ where: { id: payment.id }, data: { status: PaymentStatus.FAILED, failureReason: 'Reservation expired before payment' } });
+        if (payment.appointmentId) {
+          // Confirm only if the hold is still valid — atomic, so an expired hold can never be confirmed.
+          const { count } = await tx.appointment.updateMany({
+            where: { id: payment.appointmentId, status: AppointmentStatus.PENDING_PAYMENT, holdExpiresAt: { gt: new Date() } },
+            data: { status: AppointmentStatus.CONFIRMED, holdExpiresAt: null },
+          });
+          if (!count) throw new ReservationExpired();
+          const a = await tx.appointment.findUniqueOrThrow({ where: { id: payment.appointmentId }, select: { slotId: true } });
+          await tx.appointmentSlot.update({ where: { id: a.slotId }, data: { status: SlotStatus.BOOKED, holdExpiresAt: null } });
+        }
+        if (payment.callRequestId) {
+          const { count } = await tx.callRequest.updateMany({
+            where: { id: payment.callRequestId, status: CallRequestStatus.PAYMENT_PENDING },
+            data: { status: CallRequestStatus.QUEUED, queuedAt: new Date() },
+          });
+          if (!count) throw new ReservationExpired();
+        }
+        return 'paid' as const;
+      });
+    } catch (e) {
+      if (!(e instanceof ReservationExpired)) throw e;
+      // The transaction rolled back the claim; record the failure only if nobody else closed it meanwhile.
+      await this.prisma.payment.updateMany({
+        where: { id: payment.id, status: PaymentStatus.INITIATED },
+        data: { status: PaymentStatus.FAILED, failureReason: 'Reservation expired before payment' },
+      });
+      throw new ConflictException('The reservation expired before payment. No money was taken — please book again');
+    }
+
+    // Another request for the same payment already finished: return its result instead of failing.
+    if (outcome === 'duplicate') {
+      const current = await this.result(payment.id);
+      if (current.status === PaymentStatus.SUCCESS) return current;
       throw new ConflictException('The reservation expired before payment. No money was taken — please book again');
     }
 
